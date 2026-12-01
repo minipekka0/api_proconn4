@@ -1,0 +1,712 @@
+# OpenAPI 3.1 description of the Stats API. Open in https://editor.swagger.io (File → Import file).
+# Webhook details (retries, state machine): webhooks.md. Contract with the game server: partner-contract.md.
+openapi: 3.1.0
+
+info:
+  title: Connect Four Stats API
+  version: 1.0.0
+  description: |
+    ELO ratings, ranks, leaderboard, match history and statistics of Connect Four players,
+    with signed webhooks for rank changes and a new leader.
+
+    - **Authentication:** header `X-API-Key` on every endpoint except `GET /health`.
+    - **Rate limit:** 120 requests per minute per API key (sliding window) → `429` + `Retry-After`.
+    - **Errors:** always `{ "error": "CODE", "message": "..." }`.
+    - **Pagination:** `?page=1&limit=20` (page ≥ 1, 1 ≤ limit ≤ 100) → `{ "items": [...], "page": 1, "limit": 20, "total": 57 }`.
+    - **Ranks:** BRONZE < 1000 ≤ SILVER < 1200 ≤ GOLD < 1400 ≤ DIAMOND.
+    - **ELO:** E = 1 / (1 + 10^((R_opp − R)/400)), R' = round(R + K·(S − E)), K = 40 for a player's first 10 rated games, then 20.
+    - **Anti-farming:** when the same two players already played 5 matches within 60 minutes, further matches are stored but unrated.
+
+servers:
+  - url: http://localhost:4000
+    description: Local development
+
+security:
+  - ApiKey: []
+
+tags:
+  - name: Game server contract
+    description: Endpoints the Connect Four game server uses (see partner-contract.md).
+  - name: Players
+  - name: Leaderboard
+  - name: Webhooks
+  - name: Health
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Is the API running? (no API key)
+      security: []
+      responses:
+        '200':
+          description: Running.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+              example: { status: ok, uptime: 3600, pendingDeliveries: 0, failedDeliveries: 1, players: 12, matches: 57, subscriptions: 1 }
+
+  /players/{playerId}/rating:
+    get:
+      tags: [Game server contract]
+      operationId: getPlayerRating
+      summary: Current rating and rank of a player
+      parameters: [{ $ref: '#/components/parameters/PlayerId' }]
+      responses:
+        '200':
+          description: Known player.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Rating' }
+              example: { playerId: richard, rating: 1032, rank: SILVER }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404': { $ref: '#/components/responses/PlayerNotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /matches:
+    post:
+      tags: [Game server contract]
+      operationId: recordMatch
+      summary: Record a finished match (ELO, statistics, webhooks)
+      description: |
+        Unknown players are created with rating 1000. The same `matchId` again is answered with the original
+        answer + `"duplicate": true` and changes nothing (the game server retries after timeouts).
+        Webhooks caused by the match are sent only after this answer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MatchInput' }
+            example:
+              matchId: m_8f3a12bc
+              playerA: richard
+              playerB: lukas
+              result: A_WIN
+              endedAt: '2026-12-01T14:20:00.000Z'
+              startedAt: '2026-12-01T14:17:12.000Z'
+              endReason: FOUR_IN_A_ROW
+              moveCount: 17
+      responses:
+        '201':
+          description: Recorded.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MatchRecorded' }
+              examples:
+                rated:
+                  value: { matchId: m_8f3a12bc, ratings: { richard: 1048, lukas: 984 }, ratingChanges: { richard: 16, lukas: -16 }, rated: true }
+                unratedAntiFarming:
+                  summary: 6th match of the same pair within 60 minutes
+                  value: { matchId: m_91aa02cd, ratings: { richard: 1048, lukas: 984 }, ratingChanges: { richard: 0, lukas: 0 }, rated: false }
+        '200':
+          description: This matchId was already recorded — the original answer, nothing changed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MatchRecorded' }
+              example: { matchId: m_8f3a12bc, ratings: { richard: 1048, lukas: 984 }, ratingChanges: { richard: 16, lukas: -16 }, rated: true, duplicate: true }
+        '400':
+          description: Missing or invalid field, `playerA` = `playerB`, `endedAt` in the future, inconsistent `endReason`, body not JSON.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: VALIDATION_ERROR, message: '"playerA" and "playerB" must be different players. "result" must be one of A_WIN, B_WIN, DRAW.' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /matches/{matchId}:
+    get:
+      tags: [Players]
+      operationId: getMatch
+      summary: One stored match
+      parameters:
+        - name: matchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The match as stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StoredMatch' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404':
+          description: Unknown match.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: NOT_FOUND, message: Unknown match. }
+
+  /players/{playerId}:
+    get:
+      tags: [Players]
+      operationId: getPlayerProfile
+      summary: Profile with statistics and leaderboard position
+      parameters: [{ $ref: '#/components/parameters/PlayerId' }]
+      responses:
+        '200':
+          description: The profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayerProfile' }
+              example:
+                playerId: richard
+                rating: 1048
+                rank: SILVER
+                position: 2
+                stats: { gamesPlayed: 14, ratedGames: 13, wins: 9, losses: 4, draws: 1, winrate: 0.643, currentWinStreak: 3, longestWinStreak: 4, peakRating: 1061 }
+                createdAt: '2026-11-30T09:12:00.000Z'
+                lastMatchAt: '2026-12-01T14:20:00.000Z'
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404': { $ref: '#/components/responses/PlayerNotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /players/{playerId}/matches:
+    get:
+      tags: [Players]
+      operationId: getPlayerMatches
+      summary: Match history of a player, newest first
+      parameters:
+        - $ref: '#/components/parameters/PlayerId'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: result
+          in: query
+          description: Only matches with this result from the player's point of view (case-insensitive).
+          schema: { type: string, enum: [WIN, LOSS, DRAW] }
+      responses:
+        '200':
+          description: One page of the history.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MatchHistoryPage' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404': { $ref: '#/components/responses/PlayerNotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /leaderboard:
+    get:
+      tags: [Leaderboard]
+      operationId: getLeaderboard
+      summary: Leaderboard with positions, filter by rank, three sort orders
+      description: |
+        `position` is the place in the whole leaderboard for the chosen sort, also when filtered by `rank`.
+        Ties: rating → wins → playerId; winrate → games → rating → playerId; wins → rating → playerId.
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: rank
+          in: query
+          schema: { $ref: '#/components/schemas/Rank' }
+        - name: sort
+          in: query
+          schema: { type: string, enum: [rating, winrate, wins], default: rating }
+      responses:
+        '200':
+          description: One page of the leaderboard.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LeaderboardPage' }
+              example:
+                items:
+                  - { position: 1, playerId: erin, rating: 1421, rank: DIAMOND, gamesPlayed: 31, wins: 22, losses: 8, draws: 1, winrate: 0.71 }
+                  - { position: 2, playerId: richard, rating: 1048, rank: SILVER, gamesPlayed: 14, wins: 9, losses: 4, draws: 1, winrate: 0.643 }
+                page: 1
+                limit: 20
+                total: 2
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  /subscriptions:
+    post:
+      tags: [Game server contract, Webhooks]
+      operationId: subscribe
+      summary: Register a webhook URL (checked with a signed test event)
+      description: |
+        A NEW URL first gets a signed `subscription.test` event; any 2xx creates the subscription.
+        The same URL again returns the existing subscription (200) and updates its `events`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriptionInput' }
+            example: { url: 'http://192.168.1.20:3000/webhooks/stats', events: [player.rank_changed, leaderboard.new_leader] }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+              example: { subscriptionId: sub_1a2b3c4d, url: 'http://192.168.1.20:3000/webhooks/stats', events: [player.rank_changed, leaderboard.new_leader], createdAt: '2026-12-01T14:00:00.000Z' }
+        '200':
+          description: This URL is already subscribed — the existing subscription.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        '400':
+          description: Invalid input, or the URL did not accept the test event.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unreachable:
+                  value: { error: WEBHOOK_URL_UNREACHABLE, message: 'The URL did not answer the test event (ECONNREFUSED). Is the server running and reachable from this computer?' }
+                rejected:
+                  value: { error: WEBHOOK_URL_REJECTED, message: 'The URL rejected the signed test event with HTTP 401. Is WEBHOOK_SECRET the same on both sides?' }
+                invalid:
+                  value: { error: VALIDATION_ERROR, message: '"url" must be a valid http:// or https:// URL, e.g. http://192.168.1.20:3000/webhooks/stats.' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    get:
+      tags: [Webhooks]
+      operationId: listSubscriptions
+      summary: All subscriptions (oldest first)
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of subscriptions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionPage' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+
+  /subscriptions/{subscriptionId}:
+    delete:
+      tags: [Webhooks]
+      operationId: unsubscribe
+      summary: Unsubscribe; waiting deliveries of this subscriber end as FAILED
+      parameters:
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: { type: string, example: sub_1a2b3c4d }
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404':
+          description: Unknown subscription.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: SUBSCRIPTION_NOT_FOUND, message: Unknown subscription. }
+
+  /webhooks/deliveries:
+    get:
+      tags: [Webhooks]
+      operationId: listDeliveries
+      summary: History of webhook deliveries, newest first
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/DeliveryStatus' }
+      responses:
+        '200':
+          description: One page of deliveries.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeliveryPage' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+
+  /webhooks/deliveries/{deliveryId}/retry:
+    post:
+      tags: [Webhooks]
+      operationId: retryDelivery
+      summary: Send a FAILED delivery again (FAILED → PENDING, fresh retry schedule)
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: { type: string, example: dlv_5e0c1a9b7f21 }
+      responses:
+        '202':
+          description: Queued again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Delivery' }
+        '401': { $ref: '#/components/responses/InvalidApiKey' }
+        '404':
+          description: Unknown delivery.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: DELIVERY_NOT_FOUND, message: Unknown delivery. }
+        '409':
+          description: The delivery is not FAILED, or its subscription was deleted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: INVALID_STATE, message: 'Only FAILED deliveries can be retried, this one is DELIVERED.' }
+
+webhooks:
+  playerRankChanged:
+    post:
+      summary: player.rank_changed — a player's rank changed after a match
+      description: Sent to every subscriber of this event. Signed, see the headers. Retried after 1 s, 5 s, 30 s, 2 min on 5xx / timeout.
+      parameters: [{ $ref: '#/components/parameters/WebhookTimestamp' }, { $ref: '#/components/parameters/WebhookSignature' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RankChangedEvent' }
+            example: { eventId: evt_3f9a01c2b7d4, type: player.rank_changed, occurredAt: '2026-12-01T14:20:01.000Z', data: { playerId: richard, oldRank: SILVER, newRank: GOLD, rating: 1205 } }
+      responses:
+        '200': { $ref: '#/components/responses/WebhookAccepted' }
+        '400': { description: The subscriber rejected the body — not retried. }
+        '401': { description: The subscriber rejected the signature — not retried. }
+        '5XX': { description: Retried later. }
+  leaderboardNewLeader:
+    post:
+      summary: leaderboard.new_leader — the first place changed
+      parameters: [{ $ref: '#/components/parameters/WebhookTimestamp' }, { $ref: '#/components/parameters/WebhookSignature' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewLeaderEvent' }
+            example: { eventId: evt_77ab01ce22f0, type: leaderboard.new_leader, occurredAt: '2026-12-01T14:20:01.000Z', data: { playerId: richard, rating: 1460 } }
+      responses:
+        '200': { $ref: '#/components/responses/WebhookAccepted' }
+  subscriptionTest:
+    post:
+      summary: subscription.test — sent once when a URL is subscribed; any 2xx means OK
+      parameters: [{ $ref: '#/components/parameters/WebhookTimestamp' }, { $ref: '#/components/parameters/WebhookSignature' }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubscriptionTestEvent' }
+            example: { eventId: evt_0b1c2d3e4f50, type: subscription.test, occurredAt: '2026-12-01T14:00:00.000Z', data: {} }
+      responses:
+        '200': { $ref: '#/components/responses/WebhookAccepted' }
+
+components:
+  securitySchemes:
+    ApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  parameters:
+    PlayerId:
+      name: playerId
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9_-]{3,20}$', example: richard }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    WebhookTimestamp:
+      name: X-Webhook-Timestamp
+      in: header
+      required: true
+      description: Unix time in seconds; new for every attempt.
+      schema: { type: string, example: '1796134800' }
+    WebhookSignature:
+      name: X-Webhook-Signature
+      in: header
+      required: true
+      description: '`sha256=` + hex of HMAC-SHA256(WEBHOOK_SECRET, timestamp + "." + rawBody).'
+      schema: { type: string, pattern: '^sha256=[0-9a-f]{64}$' }
+
+  responses:
+    ValidationError:
+      description: Invalid path or query parameter.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: VALIDATION_ERROR, message: '"limit" must be a whole number 1–100.' }
+    InvalidApiKey:
+      description: Missing or wrong X-API-Key header.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: INVALID_API_KEY, message: Missing X-API-Key header. }
+    PlayerNotFound:
+      description: Unknown player (the game server then uses rating 1000).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: PLAYER_NOT_FOUND, message: Unknown player. }
+    RateLimited:
+      description: More than 120 requests per minute for this API key.
+      headers:
+        Retry-After:
+          description: Seconds until the next request is allowed.
+          schema: { type: integer, example: 12 }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: RATE_LIMITED, message: 'Too many requests: at most 120 per 60 s for one API key. Try again in 12 s.' }
+    PayloadTooLarge:
+      description: Body larger than 32 kB.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: PAYLOAD_TOO_LARGE, message: Request body is too large. }
+    InternalError:
+      description: Unexpected error (for example the data file could not be written). The game server retries.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: INTERNAL_ERROR, message: Unexpected server error. }
+    WebhookAccepted:
+      description: 'Delivered. The game server answers { "status": "accepted" | "duplicate" | "ignored" }.'
+
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum: [VALIDATION_ERROR, INVALID_API_KEY, RATE_LIMITED, NOT_FOUND, PLAYER_NOT_FOUND, SUBSCRIPTION_NOT_FOUND, DELIVERY_NOT_FOUND,
+                 INVALID_STATE, WEBHOOK_URL_UNREACHABLE, WEBHOOK_URL_REJECTED, PAYLOAD_TOO_LARGE, INTERNAL_ERROR]
+        message: { type: string, description: Human-readable explanation (all validation problems at once). }
+
+    Rank:
+      type: string
+      enum: [BRONZE, SILVER, GOLD, DIAMOND]
+
+    Rating:
+      type: object
+      required: [playerId, rating, rank]
+      properties:
+        playerId: { type: string }
+        rating: { type: integer }
+        rank: { $ref: '#/components/schemas/Rank' }
+
+    MatchInput:
+      type: object
+      required: [matchId, playerA, playerB, result, endedAt]
+      description: Unknown extra fields are ignored.
+      properties:
+        matchId: { type: string, pattern: '^[A-Za-z0-9_.:-]{1,64}$', description: Unique; used for deduplication. }
+        playerA: { type: string, pattern: '^[a-z0-9_-]{3,20}$', description: The player who moved first. }
+        playerB: { type: string, pattern: '^[a-z0-9_-]{3,20}$', description: Must differ from playerA. }
+        result: { type: string, enum: [A_WIN, B_WIN, DRAW] }
+        endedAt: { type: string, format: date-time, description: At most 5 minutes in the future (clock difference). }
+        startedAt: { type: [string, 'null'], format: date-time, description: Not after endedAt. }
+        endReason:
+          type: [string, 'null']
+          enum: [FOUR_IN_A_ROW, BOARD_FULL, TIMEOUT, DISCONNECT, RESIGN, null]
+          description: BOARD_FULL goes only with DRAW, and DRAW only with BOARD_FULL.
+        moveCount: { type: [integer, 'null'], minimum: 0, maximum: 42 }
+
+    MatchRecorded:
+      type: object
+      required: [matchId, ratings, ratingChanges, rated]
+      properties:
+        matchId: { type: string }
+        ratings:
+          type: object
+          description: New rating of both players (unchanged when rated is false).
+          additionalProperties: { type: integer }
+        ratingChanges:
+          type: object
+          additionalProperties: { type: integer }
+        rated: { type: boolean, description: false = anti-farming, ELO did not change. }
+        duplicate: { type: boolean, description: Only on the 200 answer to a repeated matchId. }
+
+    StoredMatch:
+      allOf:
+        - $ref: '#/components/schemas/MatchInput'
+        - type: object
+          properties:
+            rated: { type: boolean }
+            ratingsBefore: { type: object, additionalProperties: { type: integer } }
+            ratingsAfter: { type: object, additionalProperties: { type: integer } }
+            ratingChanges: { type: object, additionalProperties: { type: integer } }
+            receivedAt: { type: string, format: date-time }
+
+    PlayerStats:
+      type: object
+      properties:
+        gamesPlayed: { type: integer, description: All recorded matches (rated and unrated). }
+        ratedGames: { type: integer, description: Matches that changed ELO; K = 40 while below 10. }
+        wins: { type: integer }
+        losses: { type: integer }
+        draws: { type: integer }
+        winrate: { type: number, minimum: 0, maximum: 1, description: wins / gamesPlayed, 3 decimals. }
+        currentWinStreak: { type: integer, description: Wins in a row up to the latest match (by endedAt). }
+        longestWinStreak: { type: integer }
+        peakRating: { type: integer, description: Highest rating ever reached. }
+
+    PlayerProfile:
+      type: object
+      properties:
+        playerId: { type: string }
+        rating: { type: integer }
+        rank: { $ref: '#/components/schemas/Rank' }
+        position: { type: integer, description: Place in the leaderboard by rating. }
+        stats: { $ref: '#/components/schemas/PlayerStats' }
+        createdAt: { type: string, format: date-time }
+        lastMatchAt: { type: [string, 'null'], format: date-time }
+
+    MatchHistoryItem:
+      type: object
+      properties:
+        matchId: { type: string }
+        opponentId: { type: string }
+        result: { type: string, enum: [WIN, LOSS, DRAW], description: From the player's point of view. }
+        playedFirst: { type: boolean }
+        rated: { type: boolean }
+        ratingBefore: { type: integer }
+        ratingAfter: { type: integer }
+        ratingChange: { type: integer }
+        endReason: { type: [string, 'null'] }
+        moveCount: { type: [integer, 'null'] }
+        startedAt: { type: [string, 'null'], format: date-time }
+        endedAt: { type: string, format: date-time }
+
+    LeaderboardEntry:
+      type: object
+      properties:
+        position: { type: integer }
+        playerId: { type: string }
+        rating: { type: integer }
+        rank: { $ref: '#/components/schemas/Rank' }
+        gamesPlayed: { type: integer }
+        wins: { type: integer }
+        losses: { type: integer }
+        draws: { type: integer }
+        winrate: { type: number }
+
+    SubscriptionInput:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string, format: uri, description: 'http:// or https://' }
+        events:
+          type: array
+          minItems: 1
+          items: { type: string, enum: [player.rank_changed, leaderboard.new_leader] }
+          description: Default all events.
+
+    Subscription:
+      type: object
+      properties:
+        subscriptionId: { type: string }
+        url: { type: string }
+        events: { type: array, items: { type: string } }
+        createdAt: { type: string, format: date-time }
+
+    DeliveryStatus:
+      type: string
+      enum: [PENDING, RETRYING, DELIVERED, FAILED]
+
+    Delivery:
+      type: object
+      properties:
+        deliveryId: { type: string }
+        eventId: { type: string }
+        eventType: { type: string }
+        subscriptionId: { type: [string, 'null'], description: null for a failed subscription test. }
+        url: { type: string }
+        status: { $ref: '#/components/schemas/DeliveryStatus' }
+        attempts: { type: integer }
+        createdAt: { type: string, format: date-time }
+        lastAttemptAt: { type: [string, 'null'], format: date-time }
+        nextAttemptAt: { type: [string, 'null'], format: date-time }
+        deliveredAt: { type: [string, 'null'], format: date-time }
+        lastStatusCode: { type: [integer, 'null'], description: null = no answer. }
+        lastError: { type: [string, 'null'] }
+
+    Health:
+      type: object
+      properties:
+        status: { const: ok }
+        uptime: { type: integer, description: Seconds since the start. }
+        pendingDeliveries: { type: integer, description: PENDING + RETRYING webhook deliveries. }
+        failedDeliveries: { type: integer }
+        players: { type: integer }
+        matches: { type: integer }
+        subscriptions: { type: integer }
+
+    PageInfo:
+      type: object
+      required: [page, limit, total]
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer, description: Number of all items (all pages). }
+    MatchHistoryPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/MatchHistoryItem' } }
+    LeaderboardPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/LeaderboardEntry' } }
+    SubscriptionPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Subscription' } }
+    DeliveryPage:
+      allOf:
+        - $ref: '#/components/schemas/PageInfo'
+        - type: object
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Delivery' } }
+
+    EventEnvelope:
+      type: object
+      required: [eventId, type, occurredAt, data]
+      properties:
+        eventId: { type: string, description: Unique; the receiver ignores a repeated one. }
+        type: { type: string }
+        occurredAt: { type: string, format: date-time }
+        data: { type: object }
+    RankChangedEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            type: { const: player.rank_changed }
+            data:
+              type: object
+              required: [playerId, oldRank, newRank, rating]
+              properties:
+                playerId: { type: string }
+                oldRank: { $ref: '#/components/schemas/Rank' }
+                newRank: { $ref: '#/components/schemas/Rank' }
+                rating: { type: integer }
+    NewLeaderEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            type: { const: leaderboard.new_leader }
+            data:
+              type: object
+              required: [playerId, rating]
+              properties:
+                playerId: { type: string }
+                rating: { type: integer }
+    SubscriptionTestEvent:
+      allOf:
+        - $ref: '#/components/schemas/EventEnvelope'
+        - type: object
+          properties:
+            type: { const: subscription.test }
+            data: { type: object, maxProperties: 0 }

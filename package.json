@@ -1,0 +1,19 @@
+{
+  "name": "connect-four-stats-api",
+  "version": "1.0.0",
+  "description": "REST API with ELO ratings, ranks, leaderboard and match history for Connect Four Online, with signed webhooks.",
+  "type": "module",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "mock:game": "node dev/mock-game-server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3"
+  },
+  "engines": {
+    "node": ">=18.17"
+  }
+}
